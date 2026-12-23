@@ -3,11 +3,10 @@ from tkinter import ttk, filedialog, messagebox
 import json
 import time
 import threading
-import sys
 import ctypes
-from ctypes import wintypes
 from pynput import mouse, keyboard
 from pynput.mouse import Button, Controller
+import pydirectinput
 
 # ---------- WinAPI: чтение состояния кнопок мыши ----------
 user32 = ctypes.windll.user32
@@ -18,8 +17,8 @@ VK_MBUTTON = 0x04
 VK_XBUTTON1 = 0x05
 VK_XBUTTON2 = 0x06
 
+
 def get_pressed_buttons():
-    """Возвращает список зажатых кнопок по данным WinAPI (мгновенно, без задержек pynput)."""
     res = []
     if user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000:
         res.append("left")
@@ -34,11 +33,16 @@ def get_pressed_buttons():
     return res
 
 
+# ---------- pydirectinput: настройки для игр ----------
+pydirectinput.FAILSAFE = False   # не падать при движении в угол экрана
+pydirectinput.PAUSE = 0.005      # пауза между вызовами (по умолчанию 0.1 — слишком медленно)
+
+
 class MouseRecorderApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Mouse Recorder — дословная запись (drag-safe)")
-        self.root.geometry("580x540")
+        self.root.title("Mouse Recorder — дословная запись (игровой режим)")
+        self.root.geometry("580x560")
 
         self.events = []
         self.recording = False
@@ -101,6 +105,9 @@ class MouseRecorderApp:
         self.interp_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opts, text="Плавная интерполяция движений (drag-safe)", variable=self.interp_var).pack(anchor=tk.W, pady=(6, 0))
 
+        self.delta_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opts, text="Игровой режим: относительные дельты (для drag в играх)", variable=self.delta_var).pack(anchor=tk.W)
+
         self.move_filter_var = tk.IntVar(value=0)
         ttk.Label(opts, text="Фильтр движений по времени, мс (0 = всё):").pack(anchor=tk.W, pady=(6, 0))
         ttk.Entry(opts, textvariable=self.move_filter_var, width=8).pack(anchor=tk.W)
@@ -110,16 +117,13 @@ class MouseRecorderApp:
         self.log_text = tk.Text(log_frame, height=10, state=tk.DISABLED)
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
-        # --- Глобальные хоткеи ---
         self.kb_listener = keyboard.Listener(on_press=self._on_key_press)
         self.kb_listener.daemon = True
         self.kb_listener.start()
 
-        # периодическое обновление UI + состояния кнопок
         self.root.after(50, self._flush_pending)
         self.root.after(100, self._update_buttons_indicator)
 
-    # ---------- Индикатор зажатых кнопок ----------
     def _update_buttons_indicator(self):
         try:
             pressed = get_pressed_buttons()
@@ -132,7 +136,6 @@ class MouseRecorderApp:
             pass
         self.root.after(100, self._update_buttons_indicator)
 
-    # ---------- Хоткеи ----------
     def _on_key_press(self, key):
         try:
             if key == keyboard.Key.f7:
@@ -158,7 +161,6 @@ class MouseRecorderApp:
         if not self.recording and not self.playing and self.events:
             self.start_playback()
 
-    # ---------- Буфер ----------
     def _flush_pending(self):
         with self._lock:
             batch = self._pending
@@ -174,7 +176,6 @@ class MouseRecorderApp:
             self.events.append(ev)
             self._pending.append(ev)
 
-    # ---------- Запись ----------
     def start_recording(self):
         if self.recording or self.playing:
             return
@@ -214,7 +215,6 @@ class MouseRecorderApp:
         if self.listener:
             self.listener.stop()
             self.listener = None
-        # гарантированно отпускаем всё, что зажато
         for bname in list(self._buttons_down):
             try:
                 self.mouse_controller.release(self._map_button(bname))
@@ -239,18 +239,9 @@ class MouseRecorderApp:
             return
         self._last_move_t = now
         self._last_recorded_pos = (x, y)
-
-        # ВАЖНО: читаем состояние кнопок напрямую из WinAPI в момент движения
         pressed_now = set(get_pressed_buttons())
         self._buttons_down = pressed_now
-
-        self._push_event({
-            "type": "move",
-            "t": now,
-            "x": x,
-            "y": y,
-            "buttons": sorted(pressed_now),
-        })
+        self._push_event({"type": "move", "t": now, "x": x, "y": y, "buttons": sorted(pressed_now)})
 
     def _on_click(self, x, y, button, pressed):
         if not self.recording:
@@ -261,14 +252,12 @@ class MouseRecorderApp:
             self._buttons_down.add(name)
         else:
             self._buttons_down.discard(name)
-        # синхронизируем с WinAPI (на случай рассинхрона pynput)
         pressed_now = set(get_pressed_buttons())
         if pressed:
             pressed_now.add(name)
         else:
             pressed_now.discard(name)
         self._buttons_down = pressed_now
-
         self._push_event({
             "type": "click",
             "t": t,
@@ -293,7 +282,6 @@ class MouseRecorderApp:
             "buttons": sorted(get_pressed_buttons()),
         })
 
-    # ---------- UI лог ----------
     def update_count(self):
         self.count_var.set(f"Событий: {len(self.events)}")
 
@@ -314,14 +302,12 @@ class MouseRecorderApp:
         self.log_text.see(tk.END)
         self.log_text.config(state=tk.DISABLED)
 
-    # ---------- Воспроизведение ----------
     def start_playback(self):
         if not self.events or self.playing or self.recording:
             return
-        # принудительно отпускаем все кнопки перед стартом
-        for b in (Button.left, Button.right, Button.middle):
+        for b in ('left', 'right', 'middle'):
             try:
-                self.mouse_controller.release(b)
+                pydirectinput.mouseUp(button=b)
             except Exception:
                 pass
         self.playing = True
@@ -359,18 +345,17 @@ class MouseRecorderApp:
             speed = 1000.0
 
         interpolate = self.interp_var.get()
+        use_deltas = self.delta_var.get()
 
-        for b in (Button.left, Button.right, Button.middle):
+        for b in ('left', 'right', 'middle'):
             try:
-                self.mouse_controller.release(b)
+                pydirectinput.mouseUp(button=b)
             except Exception:
                 pass
 
         start = time.perf_counter()
-        prev_move = None
+        prev_pos = None
         prev_event_t = 0.0
-
-        # храним, какие кнопки сейчас зажаты при воспроизведении
         currently_down = set()
 
         try:
@@ -386,82 +371,90 @@ class MouseRecorderApp:
 
                 if t == "move":
                     x, y = ev["x"], ev["y"]
-                    # если в событии указано, что кнопка зажата, но мы её ещё не нажали — нажмём
+
+                    # синхронизация состояния кнопок
                     want_buttons = set(ev.get("buttons", []))
                     for bname in want_buttons - currently_down:
-                        btn = self._map_button(bname)
-                        self.mouse_controller.press(btn)
+                        pydirectinput.mouseDown(button=self._map_button_name(bname))
                         currently_down.add(bname)
-                    # если кнопка больше не зажата — отпустим
                     for bname in currently_down - want_buttons:
-                        btn = self._map_button(bname)
-                        self.mouse_controller.release(btn)
+                        pydirectinput.mouseUp(button=self._map_button_name(bname))
                         currently_down.discard(bname)
 
-                    if interpolate and prev_move is not None:
-                        px, py = prev_move
-                        dx, dy = x - px, y - py
-                        dist = max(abs(dx), abs(dy))
-                        if dist > 2:
-                            steps = int(dist / 2)
-                            dt = (ev["t"] - prev_event_t) / max(steps, 1)
-                            for i in range(1, steps + 1):
-                                if self.stop_play_flag:
-                                    break
-                                nx = px + dx * i / steps
-                                ny = py + dy * i / steps
-                                self.mouse_controller.position = (int(round(nx)), int(round(ny)))
-                                if mode != "instant" and dt > 0:
-                                    self._precise_sleep(time.perf_counter() + dt)
-                    self.mouse_controller.position = (x, y)
-                    prev_move = (x, y)
+                    if use_deltas and prev_pos is not None:
+                        # ИГРОВОЙ РЕЖИМ: относительное перемещение через moveRel
+                        dx = x - prev_pos[0]
+                        dy = y - prev_pos[1]
+                        if interpolate:
+                            dist = max(abs(dx), abs(dy))
+                            if dist > 4:
+                                steps = int(dist / 4)
+                                for i in range(steps):
+                                    if self.stop_play_flag:
+                                        break
+                                    pydirectinput.moveRel(int(dx / steps), int(dy / steps), relative=True)
+                            else:
+                                if dx or dy:
+                                    pydirectinput.moveRel(int(dx), int(dy), relative=True)
+                        else:
+                            if dx or dy:
+                                pydirectinput.moveRel(int(dx), int(dy), relative=True)
+                    else:
+                        # ОБЫЧНЫЙ РЕЖИМ: абсолютные координаты
+                        if interpolate and prev_pos is not None:
+                            px, py = prev_pos
+                            dx, dy = x - px, y - py
+                            dist = max(abs(dx), abs(dy))
+                            if dist > 2:
+                                steps = int(dist / 2)
+                                for i in range(1, steps + 1):
+                                    if self.stop_play_flag:
+                                        break
+                                    nx = px + dx * i / steps
+                                    ny = py + dy * i / steps
+                                    pydirectinput.moveTo(int(round(nx)), int(round(ny)))
+                        pydirectinput.moveTo(x, y)
+
+                    prev_pos = (x, y)
                     prev_event_t = ev["t"]
 
                 elif t == "click":
-                    self.mouse_controller.position = (ev["x"], ev["y"])
-                    btn = self._map_button(ev["button"])
+                    if not use_deltas:
+                        pydirectinput.moveTo(ev["x"], ev["y"])
+                    btn = self._map_button_name(ev["button"])
                     if ev["pressed"]:
-                        self.mouse_controller.press(btn)
+                        pydirectinput.mouseDown(button=btn)
                         currently_down.add(ev["button"])
                     else:
-                        self.mouse_controller.release(btn)
+                        pydirectinput.mouseUp(button=btn)
                         currently_down.discard(ev["button"])
-                    prev_move = (ev["x"], ev["y"])
+                    prev_pos = (ev["x"], ev["y"])
                     prev_event_t = ev["t"]
 
                 elif t == "scroll":
-                    self.mouse_controller.position = (ev["x"], ev["y"])
-                    dx, dy = ev["dx"], ev["dy"]
-                    steps = max(abs(dx), abs(dy), 1)
-                    for i in range(int(steps)):
-                        if self.stop_play_flag:
-                            break
-                        sx = 1 if dx > 0 else (-1 if dx < 0 else 0)
-                        sy = 1 if dy > 0 else (-1 if dy < 0 else 0)
-                        self.mouse_controller.scroll(sx, sy)
-                        if steps > 1 and mode != "instant":
-                            time.sleep(0.005)
-                        dx -= sx
-                        dy -= sy
-                    prev_move = (ev["x"], ev["y"])
+                    pydirectinput.moveTo(ev["x"], ev["y"])
+                    clicks = int(ev["dy"] / 120) if abs(ev["dy"]) >= 120 else (1 if ev["dy"] > 0 else -1)
+                    if clicks != 0:
+                        pydirectinput.scroll(clicks)
+                    prev_pos = (ev["x"], ev["y"])
                     prev_event_t = ev["t"]
+
         finally:
-            for b in (Button.left, Button.right, Button.middle):
+            for b in ('left', 'right', 'middle'):
                 try:
-                    self.mouse_controller.release(b)
+                    pydirectinput.mouseUp(button=b)
                 except Exception:
                     pass
             self.root.after(0, self._playback_finished)
 
     @staticmethod
+    def _map_button_name(name):
+        mapping = {"left": "left", "right": "right", "middle": "middle", "x1": "left", "x2": "right"}
+        return mapping.get(name, "left")
+
+    @staticmethod
     def _map_button(name):
-        mapping = {
-            "left": Button.left,
-            "right": Button.right,
-            "middle": Button.middle,
-            "x1": Button.x1,
-            "x2": Button.x2,
-        }
+        mapping = {"left": Button.left, "right": Button.right, "middle": Button.middle, "x1": Button.x1, "x2": Button.x2}
         return mapping.get(name, Button.left)
 
     def _playback_finished(self):
@@ -472,7 +465,6 @@ class MouseRecorderApp:
         self.stop_play_btn.config(state=tk.DISABLED)
         self.stop_play_flag = False
 
-    # ---------- Файлы ----------
     def save_to_file(self):
         if not self.events:
             messagebox.showwarning("Нет данных", "Сначала запишите события.")
@@ -484,7 +476,7 @@ class MouseRecorderApp:
         if not path:
             return
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"version": 3, "events": self.events}, f, ensure_ascii=False)
+            json.dump({"version": 4, "events": self.events}, f, ensure_ascii=False)
         self.set_status(f"Сохранено: {len(self.events)} событий → {path}")
 
     def load_from_file(self):
