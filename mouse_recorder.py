@@ -5,9 +5,11 @@ import time
 import threading
 import ctypes
 from ctypes import wintypes
+from pynput import mouse, keyboard
+from pynput.mouse import Button, Controller
 
 # ============================================================
-#  WinAPI: низкоуровневый хук мыши (WH_MOUSE_LL) + SendInput
+#  WinAPI: SendInput + WH_MOUSE_LL
 # ============================================================
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -25,10 +27,8 @@ WM_XBUTTONDOWN = 0x020B
 WM_XBUTTONUP = 0x020C
 WM_XBUTTON1 = 0x0001
 WM_XBUTTON2 = 0x0002
-
 LLMHF_INJECTED = 0x00000001
 
-# SendInput структуры
 INPUT_MOUSE = 0
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -40,7 +40,6 @@ MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_XDOWN = 0x0080
 MOUSEEVENTF_XUP = 0x0100
 MOUSEEVENTF_WHEEL = 0x0800
-MOUSEEVENTF_HWHEEL = 0x01000
 MOUSEEVENTF_ABSOLUTE = 0x8000
 XBUTTON1 = 0x0001
 XBUTTON2 = 0x0002
@@ -80,7 +79,6 @@ HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.L
 
 
 def send_input_mouse(dx=0, dy=0, mouseData=0, dwFlags=0):
-    """Отправить относительное движение или нажатие через SendInput."""
     inp = INPUT()
     inp.type = INPUT_MOUSE
     inp.mi.dx = int(dx)
@@ -111,13 +109,12 @@ class MouseRecorderApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Mouse Recorder — Raw Delta (игровой режим)")
-        self.root.geometry("640x600")
+        self.root.geometry("640x620")
 
         self.events = []
         self.recording = False
         self.playing = False
         self.start_time = 0.0
-        self.kb_listener = None
         self.play_thread = None
         self.stop_play_flag = False
 
@@ -130,6 +127,8 @@ class MouseRecorderApp:
         self._hook_proc = None
         self._hook_thread = None
         self._hook_ready = threading.Event()
+        self._hook_ok = False
+        self._pynput_listener = None
 
         # --- GUI ---
         frame = ttk.Frame(root, padding=10)
@@ -143,6 +142,9 @@ class MouseRecorderApp:
 
         self.buttons_var = tk.StringVar(value="Зажато: —")
         ttk.Label(frame, textvariable=self.buttons_var, foreground="#c792ea").pack()
+
+        self.hook_var = tk.StringVar(value="Хук: не запущен")
+        ttk.Label(frame, textvariable=self.hook_var, foreground="#8b93a7").pack()
 
         btn_frame = ttk.Frame(frame)
         btn_frame.pack(pady=10)
@@ -187,41 +189,57 @@ class MouseRecorderApp:
         self.log_text = tk.Text(log_frame, height=10, state=tk.DISABLED)
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
-        self.kb_listener = keyboard.Listener(on_press=self._on_key_press)
-        self.kb_listener.daemon = True
-        self.kb_listener.start()
+        # Хоткеи (pynput) — на уровне приложения
+        try:
+            self.kb_listener = keyboard.Listener(on_press=self._on_key_press)
+            self.kb_listener.daemon = True
+            self.kb_listener.start()
+        except Exception as e:
+            self.set_status(f"Ошибка хоткеев: {e}")
 
         self.root.after(50, self._flush_pending)
         self.root.after(100, self._update_buttons_indicator)
 
-        # запуск фонового потока хука
+        # Запуск низкоуровневого хука мыши
         self._start_hook_thread()
 
+    # ---------- Hook ----------
     def _start_hook_thread(self):
         self._hook_ready.clear()
         self._hook_thread = threading.Thread(target=self._hook_loop, daemon=True)
         self._hook_thread.start()
         self._hook_ready.wait(timeout=2)
+        if self._hook_ok:
+            self.hook_var.set("Хук: WH_MOUSE_LL активен")
+        else:
+            self.hook_var.set("Хук: не запущен (fallback pynput)")
 
     def _hook_loop(self):
-        self._hook_proc = HOOKPROC(self._hook_callback)
-        self._hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._hook_proc, kernel32.GetModuleHandleW(None), 0)
-        self._hook_ready.set()
-        msg = wintypes.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
+        try:
+            self._hook_proc = HOOKPROC(self._hook_callback)
+            self._hook = user32.SetWindowsHookExW(
+                WH_MOUSE_LL, self._hook_proc, kernel32.GetModuleHandleW(None), 0
+            )
+            self._hook_ok = bool(self._hook)
+            self._hook_ready.set()
+            if not self._hook:
+                return
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            self._hook_ok = False
+            self._hook_ready.set()
 
     def _hook_callback(self, nCode, wParam, lParam):
         if nCode >= 0 and self.recording:
             try:
                 data = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                # игнорируем собственные инъекции (при воспроизведении)
                 if not (data.flags & LLMHF_INJECTED):
                     now = time.perf_counter() - self.start_time
                     x, y = data.pt.x, data.pt.y
-                    dx = 0
-                    dy = 0
+                    dx = dy = 0
                     if self._last_raw_pos is not None:
                         dx = x - self._last_raw_pos[0]
                         dy = y - self._last_raw_pos[1]
@@ -231,13 +249,8 @@ class MouseRecorderApp:
                         pressed = get_pressed_buttons()
                         self._buttons_down = set(pressed)
                         self._push_event({
-                            "type": "move",
-                            "t": now,
-                            "x": x,
-                            "y": y,
-                            "dx": dx,
-                            "dy": dy,
-                            "buttons": sorted(pressed),
+                            "type": "move", "t": now, "x": x, "y": y,
+                            "dx": dx, "dy": dy, "buttons": sorted(pressed),
                         })
                     elif wParam in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN):
                         if wParam == WM_LBUTTONDOWN:
@@ -274,18 +287,7 @@ class MouseRecorderApp:
                 pass
         return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
 
-    def _update_buttons_indicator(self):
-        try:
-            pressed = get_pressed_buttons()
-            if pressed:
-                short = [{"left": "L", "right": "R", "middle": "M", "x1": "X1", "x2": "X2"}[b] for b in pressed]
-                self.buttons_var.set("Зажато: " + " ".join(short))
-            else:
-                self.buttons_var.set("Зажато: —")
-        except Exception:
-            pass
-        self.root.after(100, self._update_buttons_indicator)
-
+    # ---------- Хоткеи ----------
     def _on_key_press(self, key):
         try:
             if key == keyboard.Key.f7:
@@ -311,6 +313,7 @@ class MouseRecorderApp:
         if not self.recording and not self.playing and self.events:
             self.start_playback()
 
+    # ---------- Буфер / UI ----------
     def _flush_pending(self):
         with self._lock:
             batch = self._pending
@@ -326,6 +329,19 @@ class MouseRecorderApp:
             self.events.append(ev)
             self._pending.append(ev)
 
+    def _update_buttons_indicator(self):
+        try:
+            pressed = get_pressed_buttons()
+            if pressed:
+                short = [{"left": "L", "right": "R", "middle": "M", "x1": "X1", "x2": "X2"}[b] for b in pressed]
+                self.buttons_var.set("Зажато: " + " ".join(short))
+            else:
+                self.buttons_var.set("Зажато: —")
+        except Exception:
+            pass
+        self.root.after(100, self._update_buttons_indicator)
+
+    # ---------- Запись ----------
     def start_recording(self):
         if self.recording or self.playing:
             return
@@ -341,15 +357,67 @@ class MouseRecorderApp:
         self.play_btn.config(state=tk.DISABLED)
         self.start_time = time.perf_counter()
 
+        # если хук не поднялся — fallback на pynput
+        if not self._hook_ok:
+            try:
+                self._pynput_listener = mouse.Listener(
+                    on_move=self._fallback_move,
+                    on_click=self._fallback_click,
+                    on_scroll=self._fallback_scroll,
+                )
+                self._pynput_listener.start()
+            except Exception:
+                pass
+
     def stop_recording(self):
         if not self.recording:
             return
         self.recording = False
+        if self._pynput_listener:
+            try:
+                self._pynput_listener.stop()
+            except Exception:
+                pass
+            self._pynput_listener = None
         self.set_status(f"Запись остановлена. Событий: {len(self.events)}")
         self.rec_btn.config(state=tk.NORMAL)
         self.stop_btn.config(state=tk.DISABLED)
         if self.events:
             self.play_btn.config(state=tk.NORMAL)
+
+    # fallback (если хук не активен)
+    def _fallback_move(self, x, y):
+        if not self.recording:
+            return
+        now = time.perf_counter() - self.start_time
+        dx = dy = 0
+        if self._last_raw_pos is not None:
+            dx = x - self._last_raw_pos[0]
+            dy = y - self._last_raw_pos[1]
+        self._last_raw_pos = (x, y)
+        pressed = get_pressed_buttons()
+        self._push_event({"type": "move", "t": now, "x": x, "y": y,
+                          "dx": dx, "dy": dy, "buttons": sorted(pressed)})
+
+    def _fallback_click(self, x, y, button, pressed):
+        if not self.recording:
+            return
+        now = time.perf_counter() - self.start_time
+        name = button.name if hasattr(button, "name") else str(button)
+        if pressed:
+            self._buttons_down.add(name)
+        else:
+            self._buttons_down.discard(name)
+        self._push_event({"type": "click", "t": now, "x": x, "y": y,
+                          "button": name, "pressed": bool(pressed),
+                          "buttons": sorted(self._buttons_down)})
+
+    def _fallback_scroll(self, x, y, dx, dy):
+        if not self.recording:
+            return
+        now = time.perf_counter() - self.start_time
+        self._push_event({"type": "scroll", "t": now, "x": x, "y": y,
+                          "dx": dx, "dy": dy, "buttons": sorted(get_pressed_buttons())})
 
     def update_count(self):
         self.count_var.set(f"Событий: {len(self.events)}")
@@ -371,10 +439,10 @@ class MouseRecorderApp:
         self.log_text.see(tk.END)
         self.log_text.config(state=tk.DISABLED)
 
+    # ---------- Воспроизведение ----------
     def start_playback(self):
         if not self.events or self.playing or self.recording:
             return
-        # отпустить всё
         for flag in (MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP):
             send_input_mouse(dwFlags=flag)
         self.playing = True
@@ -440,7 +508,6 @@ class MouseRecorderApp:
                         if dx or dy:
                             send_input_mouse(dx=dx, dy=dy, dwFlags=MOUSEEVENTF_MOVE)
                     else:
-                        # абсолютный fallback
                         sw = user32.GetSystemMetrics(0)
                         sh = user32.GetSystemMetrics(1)
                         nx = int(ev["x"] * 65535 / max(sw - 1, 1))
@@ -485,6 +552,7 @@ class MouseRecorderApp:
         self.stop_play_btn.config(state=tk.DISABLED)
         self.stop_play_flag = False
 
+    # ---------- Файлы ----------
     def save_to_file(self):
         if not self.events:
             messagebox.showwarning("Нет данных", "Сначала запишите события.")
@@ -525,9 +593,6 @@ class MouseRecorderApp:
 
 
 if __name__ == "__main__":
-    # keyboard используется только для хоткеев
-    from pynput import keyboard
-
     root = tk.Tk()
     app = MouseRecorderApp(root)
     root.mainloop()
